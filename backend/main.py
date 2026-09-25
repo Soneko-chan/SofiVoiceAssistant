@@ -1,0 +1,280 @@
+"""Sofi backend FastAPI app: /api/health, /api/chat, /api/wake/*, /api/voice."""
+import base64
+import os
+import queue
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+
+import config as cfg
+import lip_sync
+from config import log
+
+_START = time.time()
+_stt_ready = False
+_wake_events = queue.Queue()
+
+DROP_DIR = cfg.BASE / "samples" / "incoming"
+DONE_DIR = cfg.BASE / "samples" / "done"
+_VOICE_EXTS = (".wav", ".mp3", ".m4a", ".aac", ".mp4", ".ogg", ".flac", ".opus", ".webm")
+
+
+def _timestamp():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _warmup():
+    global _stt_ready
+    try:
+        t0 = time.time()
+        from process.asr_func import asr_stt
+        asr_stt.init()
+        _stt_ready = True
+        log.info("STT warmed in %.1fs", time.time() - t0)
+    except Exception as e:
+        log.error("STT warmup failed: %s", e)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    threading.Thread(target=_warmup, daemon=True).start()
+    threading.Thread(target=_watch_voice_drop, daemon=True).start()
+    threading.Thread(target=_preload_llm, daemon=True).start()
+    yield
+
+
+def _preload_llm():
+    from process.llm_funcs import llm_ollama
+    llm_ollama.warmup()
+
+
+app = FastAPI(title="Sofi Backend", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/api/health")
+def health():
+    from process.llm_funcs import llm_ollama
+    from process.tts_func import tts_engine
+    return {
+        "status": "ok",
+        "stt_ready": _stt_ready,
+        "model": llm_ollama.detect_model() or "none",
+        "tts": tts_engine.get_active_backend(),
+        "tts_latency_s": round(tts_engine.latency(), 1),
+        "uptime_s": int(time.time() - _START),
+    }
+
+
+@app.get("/api/wake/poll")
+def wake_poll():
+    try:
+        return _wake_events.get(block=False)
+    except queue.Empty:
+        return {"woken": False, "command": ""}
+
+
+@app.post("/api/wake/push")
+async def wake_push(request: Request):
+    if cfg.WAKE_TOKEN and request.headers.get("X-Wake-Token", "") != cfg.WAKE_TOKEN:
+        raise HTTPException(status_code=403, detail="bad token")
+    body = await request.json()
+    _wake_events.put({"woken": bool(body.get("woken")), "command": body.get("command", "")})
+    return {"ok": True}
+
+
+def _save_voice_meta(prompt_text, prompt_lang):
+    import yaml as _yaml
+    p = cfg.BASE / "character_config.yaml"
+    data = _yaml.safe_load(p.read_text(encoding="utf-8"))
+    data.setdefault("sovits_ping_config", {})["prompt_text"] = prompt_text
+    data["sovits_ping_config"]["prompt_lang"] = prompt_lang
+    p.write_text(_yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+
+def _ffmpeg_hint():
+    import shutil
+
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    candidates = [
+        r"C:\Users\Soneko\AppData\Local\Microsoft\WinGet\Packages\BtbN.FFmpeg.GPL.Shared.9.0_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-n9.0.1-11-ge47273f4d9-win64-gpl-shared-9.0\bin\ffmpeg.exe",
+    ]
+    for c in candidates:
+        if Path(c).exists():
+            return c
+    return "ffmpeg"
+
+
+def _decode_with_ffmpeg(raw: bytes):
+    import subprocess
+
+    import soundfile as sf
+
+    from process.wav_utils import resample_linear
+
+    tmp_in = cfg.BASE / "samples" / "_incoming_src.bin"
+    tmp_out = cfg.BASE / "samples" / "_incoming_ffmpeg.wav"
+    tmp_in.write_bytes(raw)
+    subprocess.run(
+        [_ffmpeg_hint(), "-y", "-i", str(tmp_in), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", str(tmp_out)],
+        capture_output=True,
+        creationflags=0x08000000,
+        timeout=120,
+    )
+    data, rate = sf.read(str(tmp_out), dtype="float32")
+    tmp_in.unlink(missing_ok=True)
+    tmp_out.unlink(missing_ok=True)
+    if rate != 16000:
+        data = resample_linear(data, rate, 16000)
+    return data, 16000
+
+
+def _apply_voice_bytes(raw: bytes, source_name: str):
+    """Normalize -> transcribe -> make it the live reference. Returns (text, lang)."""
+    import io
+
+    import soundfile as sf
+
+    from process.asr_func import asr_stt
+    from process.wav_utils import resample_linear
+
+    tmp_wav = cfg.BASE / "samples" / "_incoming.wav"
+
+    try:
+        data, rate = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
+    except Exception:
+        data, rate = _decode_with_ffmpeg(raw)
+    if data.ndim == 2 and data.shape[1] > 1:
+        data = data.mean(axis=1, keepdims=False)
+    elif data.ndim == 2:
+        data = data[:, 0]
+    if rate != 16000:
+        data = resample_linear(data, rate, 16000)
+    sf.write(str(tmp_wav), data, 16000, subtype="PCM_16")
+
+    text = asr_stt.transcribe(tmp_wav.read_bytes(), "auto").strip()
+    tmp_wav.unlink(missing_ok=True)
+    if len(text) < 3:
+        raise ValueError("speech not recognized: %r" % text)
+
+    has_cyrillic = any("\u0400" <= c <= "\u04ff" for c in text)
+    lang = "auto" if has_cyrillic else "en"
+    ref = cfg.SOVITS_REF_AUDIO_PATH
+    ref.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(ref), data, 16000, subtype="PCM_16")
+    _save_voice_meta(text, lang)
+    cfg.SOVITS_PROMPT_TEXT = text
+    cfg.SOVITS_PROMPT_LANG = lang
+    log.info("voice reference updated from %s: %s (prompt_lang=%s)", source_name, text, lang)
+    return text, lang
+
+
+def _watch_voice_drop():
+    DROP_DIR.mkdir(parents=True, exist_ok=True)
+    DONE_DIR.mkdir(parents=True, exist_ok=True)
+    while True:
+        try:
+            for p in list(DROP_DIR.iterdir()):
+                if not p.is_file() or p.suffix.lower() not in _VOICE_EXTS:
+                    continue
+                status = (cfg.BASE / "samples" / "voice_status.txt")
+                try:
+                    text, lang = _apply_voice_bytes(p.read_bytes(), p.name)
+                    status.write_text(f"[{_timestamp()}] VOICE UPDATED <- {p.name}: {text} (prompt_lang={lang})\n", encoding="utf-8")
+                except Exception as e:
+                    log.error("voice drop failed for %s: %s", p.name, e)
+                    status.write_text(f"[{_timestamp()}] FAILED {p.name}: {e}\n", encoding="utf-8")
+                dest = DONE_DIR / f"{datetime.now():%Y%m%d_%H%M%S}_{p.name}"
+                try:
+                    os.replace(str(p), str(dest))
+                except Exception:
+                    pass
+        except Exception as e:
+            log.warning("voice drop scan error: %s", e)
+        time.sleep(2.0)
+
+
+@app.get("/api/voice")
+def voice_info():
+    dur = 0.0
+    try:
+        from process.wav_utils import decode_wav
+        samples, rate = decode_wav(cfg.SOVITS_REF_AUDIO_PATH.read_bytes())
+        dur = len(samples) / rate if rate else 0.0
+    except Exception:
+        pass
+    return {
+        "ref": cfg.SOVITS_REF_AUDIO_PATH.name,
+        "duration_s": round(dur, 1),
+        "prompt_text": cfg.SOVITS_PROMPT_TEXT,
+        "prompt_lang": cfg.SOVITS_PROMPT_LANG,
+        "drop_dir": str(DROP_DIR),
+    }
+
+
+@app.post("/api/voice/ref")
+async def voice_set_ref(audio: UploadFile = File(...)):
+    if not _stt_ready:
+        raise HTTPException(status_code=503, detail="STT is still loading, try again in a moment")
+    raw = await audio.read()
+    text, lang = _apply_voice_bytes(raw, audio.filename or "mic.wav")
+    return {"ok": True, "prompt_text": text, "prompt_lang": lang}
+
+
+@app.post("/api/chat")
+async def chat(audio: UploadFile = File(...), lang: str = Form("auto")):
+    try:
+        if not _stt_ready:
+            raise HTTPException(status_code=503, detail="STT is still loading, try again in a moment")
+        raw = await audio.read()
+
+        from process.asr_func import asr_stt
+        from process.wav_utils import decode_wav as _decode
+        import numpy as _np
+        try:
+            _sp, _rate = _decode(raw)
+            _frac = float((_np.abs(_sp) > 0.012).mean()) if len(_sp) else 0.0
+        except Exception:
+            _frac = 1.0
+        log.info("chat lang=%s bytes=%s speech_frac=%.4f", lang, len(raw), _frac)
+
+        if _frac < 0.002:
+            short = "Не расслышала, сенпай~" if lang != "en" else "Didn't catch that, senpai~"
+            return {"user_text": "", "assistant_text": short, "audio_base64": "", "lip_params": []}
+
+        user_text = asr_stt.transcribe(raw, lang)
+        log.info("chat transcribed lang=%s text=%r len=%s", lang, user_text[:120], len(raw))
+
+        if len(user_text.strip()) < 2:
+            short = "Не расслышала, сенпай~" if lang != "en" else "Didn't catch that, senpai~"
+            return {"user_text": "", "assistant_text": short, "audio_base64": "", "lip_params": []}
+
+        from process.llm_funcs import llm_ollama
+        assistant_text = llm_ollama.llm_response(user_text, lang)
+
+        from process.tts_func import tts_engine
+        wav = tts_engine.synthesize(assistant_text, lang)
+
+        return {
+            "user_text": user_text,
+            "assistant_text": assistant_text,
+            "audio_base64": ("data:audio/wav;base64," + base64.b64encode(wav).decode()) if wav else "",
+            "lip_params": lip_sync.lip_params(wav) if wav else [],
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.exception("chat request failed")
+        raise HTTPException(status_code=500, detail=str(e))

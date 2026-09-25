@@ -1,0 +1,31 @@
+# SofiProject
+# reference clone (consult-only)
+reference/riko_project/
+
+# local model/asset trees (absolute-path referenced via backend/.env)
+Voices/
+Models/
+Piper/
+
+# models / binaries / audio blobs
+*.onnx
+*.gguf
+*.wav
+*.ckpt
+*.pth
+
+# python
+__pycache__/
+*.pyc
+backend/.venv/
+backend/chat_history.json
+backend/.env
+backend/samples/
+backend/*.log
+
+# node
+node_modules/
+frontend/dist/
+
+# gpt-sovits vendor
+vender/GPT-SoVITS/
