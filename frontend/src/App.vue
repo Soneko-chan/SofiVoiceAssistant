@@ -4,7 +4,7 @@ import PetSprite from './components/PetSprite.vue'
 import ChatWindow from './components/ChatWindow.vue'
 import VoiceButton from './components/VoiceButton.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
-import { chatWithAudio, fetchHealth, silenceWav, wakePoll, backendUrl, setBackendUrl } from './api.js'
+import { chatWithAudio, fetchHealth, tutorText, wakePoll, backendUrl, setBackendUrl } from './api.js'
 import { startMicRecording } from './mic.js'
 import { ui, format } from './i18n.js'
 
@@ -13,6 +13,7 @@ const sapi = typeof window !== 'undefined' ? window.sapi : null
 const settings = reactive({
   lang: localStorage.getItem('sofi.lang') || 'auto',
   volume: Number(localStorage.getItem('sofi.volume') || 0.9),
+  size: clampSize(Number(localStorage.getItem('sofi.size') || 1)),
   alwaysOnTop: localStorage.getItem('sofi.top') !== 'off',
   clickThrough: localStorage.getItem('sofi.ct') === 'on',
   backend: backendUrl(),
@@ -29,7 +30,16 @@ const bubbleBusy = ref(false)
 const showChat = ref(false)
 const showSettings = ref(false)
 const textInput = ref('')
-const stageOffset = reactive({ x: 0, y: 0 })
+const tutorOn = ref(false)
+const petSize = ref(Math.round(380 * settings.size))
+const BASE_W = 392
+const BASE_H = 488
+const PET_BASE = 380
+
+function clampSize(v) {
+  const n = Number(v)
+  return Math.min(1, Math.max(0.5, Number.isFinite(n) ? n : 1))
+}
 
 let audio = null
 let healthTimer = null
@@ -77,6 +87,7 @@ async function wakeTick() {
 }
 
 onMounted(() => {
+  applyWinSize()
   pollHealth()
   healthTimer = setInterval(pollHealth, 10000)
   wakeTimer = setInterval(wakeTick, 700)
@@ -94,6 +105,12 @@ function updateSettings(patch) {
   Object.assign(settings, patch)
   if (patch.lang !== undefined) localStorage.setItem('sofi.lang', patch.lang)
   if (patch.volume !== undefined) localStorage.setItem('sofi.volume', String(patch.volume))
+  if (patch.size !== undefined) {
+    settings.size = clampSize(patch.size)
+    petSize.value = Math.round(PET_BASE * settings.size)
+    localStorage.setItem('sofi.size', String(settings.size))
+    applyWinSize()
+  }
   if (patch.alwaysOnTop !== undefined) {
     localStorage.setItem('sofi.top', patch.alwaysOnTop ? 'on' : 'off')
     sapi?.setTop?.(patch.alwaysOnTop)
@@ -121,16 +138,27 @@ async function runChat(wavBlob, lang) {
   busy.value = true
   showBubble('…', true)
   try {
-    const resp = await chatWithAudio(wavBlob, lang || settings.lang)
+    const resp = await chatWithAudio(wavBlob, tutorOn.value ? 'ja' : lang)
     if (resp.user_text) messages.value.push({ role: 'user', text: resp.user_text })
-    if (resp.assistant_text) messages.value.push({ role: 'sofi', text: resp.assistant_text })
-    showBubble(resp.assistant_text || T().hm, false)
-    if (resp.audio_base64) speak(resp)
+    applySofi(resp)
   } catch (err) {
     showBubble(format(T().err, { msg: err.message }), false)
   } finally {
     busy.value = false
   }
+}
+
+function applySofi(resp) {
+  const display = resp.assistant_text || T().hm
+  const notes = resp.correction || resp.question
+  messages.value.push({
+    role: 'sofi',
+    text: display,
+    tutor: notes ? { correction: resp.correction, question: resp.question } : null,
+  })
+  if (resp.mode === 'tutor') tutorOn.value = resp.action !== 'stop'
+  showBubble(display, false)
+  if (resp.audio_base64) speak(resp)
 }
 
 function speak(resp) {
@@ -158,7 +186,16 @@ async function onTextSend() {
   if (!text) return
   textInput.value = ''
   messages.value.push({ role: 'user', text })
-  await runChat(silenceWav(0.3), settings.lang)
+  busy.value = true
+  showBubble('…', true)
+  try {
+    const resp = await tutorText(text, tutorOn.value ? 'ja' : settings.lang)
+    applySofi(resp)
+  } catch (err) {
+    showBubble(format(T().err, { msg: err.message }), false)
+  } finally {
+    busy.value = false
+  }
 }
 
 function onTap() {
@@ -169,10 +206,15 @@ function onTap() {
 const onDragStart = () => {}
 const onDrag = ({ dx, dy }) => {
   sapiMove?.({ dx, dy })
-  stageOffset.x += dx
-  stageOffset.y += dy
 }
 const onDragEnd = () => {}
+
+function applyWinSize() {
+  document.documentElement.style.setProperty('--s', String(settings.size))
+  if (sapi?.setSize) {
+    sapi.setSize(Math.round(BASE_W * settings.size), Math.round(BASE_H * settings.size))
+  }
+}
 
 function quit() {
   if (sapi?.quit) sapi.quit()
@@ -182,14 +224,11 @@ function quit() {
 
 <template>
   <div class="pet-shell">
-    <div
-      class="pet-stage"
-      :style="{ transform: `translate(${stageOffset.x}px, ${stageOffset.y}px)` }"
-    >
+    <div class="pet-stage">
       <PetSprite
         :speaking="speaking"
         :lip-params="lipParams"
-        :size="380"
+        :size="petSize"
         @drag-start="onDragStart"
         @drag="onDrag"
         @drag-end="onDragEnd"
@@ -213,7 +252,7 @@ function quit() {
       <input
         class="pet-text-input"
         v-model="textInput"
-        :placeholder="T().inputPh"
+        :placeholder="tutorOn ? '日本語で話しましょう… (пиши по-японски)' : T().inputPh"
         @keydown.enter="onTextSend"
       />
     </div>

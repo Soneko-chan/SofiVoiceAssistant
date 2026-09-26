@@ -91,9 +91,11 @@ def _enforce_language(text, lang, user_input, model):
     return _sanitize_homoglyphs(text, lang).strip()
 
 
-def _post(prompt, model):
+def _post(prompt, model, max_tokens=110, temperature=None):
     body = {"model": model, "prompt": prompt, "stream": False,
-            "temperature": LLM_TEMPERATURE, "options": {"num_ctx": 4096, "num_predict": 110}}
+            "think": False,  # qwen3 chain-of-thought eats the whole num_predict budget; disable for chat.
+            "temperature": LLM_TEMPERATURE if temperature is None else temperature,
+            "options": {"num_ctx": 4096, "num_predict": int(max_tokens)}}
     r = requests.post(f"{OLLAMA_URL}/api/generate", json=body, timeout=180)
     r.raise_for_status()
     try:
@@ -135,20 +137,23 @@ def detect_model(force=False):
     return None
 
 
-def load_history():
-    if HISTORY_FILE.exists():
+def load_history(history_file=None):
+    history_file = history_file or HISTORY_FILE
+    if history_file.exists():
         try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            with open(history_file, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception as e:
             log.warning("history load failed: %s", e)
     return [{"role": "system", "content": SYSTEM_PROMPT}]
 
 
-def save_history(history):
-    trimmed = history[:1] + history[1:][-CONTEXT_TURNS:]
+def save_history(history, history_file=None, context_turns=None):
+    history_file = history_file or HISTORY_FILE
+    cap = context_turns or CONTEXT_TURNS
+    trimmed = history[:1] + history[1:][-cap:]
     try:
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        with open(history_file, "w", encoding="utf-8") as f:
             json.dump(trimmed, f, ensure_ascii=False, indent=2)
     except Exception as e:
         log.warning("save_history failed: %s", e)
@@ -160,17 +165,22 @@ def _format_prompt(history):
     return "\n".join(lines) + "\nAssistant:"
 
 
-def llm_response(user_input, lang="auto"):
+def llm_response(user_input, lang="auto", system_prompt=None, history_file=None,
+                 context_turns=None, max_tokens=110, temperature=None):
     model = detect_model()
     if not model:
         raise RuntimeError("no Ollama model available")
+    system_prompt = system_prompt or SYSTEM_PROMPT
+    history_file = history_file or HISTORY_FILE
     strict = lang in ("ru", "en")
-    history = load_history()
+    history = load_history(history_file)
+    if history[0].get("content") != system_prompt or history[0].get("role") != "system":
+        history = [{"role": "system", "content": system_prompt}] + history[1:]
     user_msg = {"role": "user", "content": user_input}
     prompt = _format_prompt(history + [user_msg])
     if strict:
         prompt += _LANG_DIRECTIVES[lang]
-    reply = _post(prompt, model) or ""
+    reply = _post(prompt, model, max_tokens=max_tokens, temperature=temperature) or ""
     if strict:
         reply = _enforce_language(reply, lang, user_input, model)
     else:
@@ -178,5 +188,5 @@ def llm_response(user_input, lang="auto"):
         reply = _sanitize_homoglyphs(reply, "ru").strip()
     history.append(user_msg)
     history.append({"role": "assistant", "content": reply})
-    save_history(history)
+    save_history(history, history_file, context_turns)
     return reply
