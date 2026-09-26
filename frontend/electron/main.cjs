@@ -5,8 +5,8 @@ const isDev = process.argv.includes('--dev')
 
 function createWindow() {
   const win = new BrowserWindow({
-    width: 540,
-    height: 640,
+    width: 392,
+    height: 488,
     transparent: true,
     frame: false,
     resizable: false,
@@ -38,6 +38,13 @@ function createWindow() {
   ipcMain.on('sapi:move-by', (_e, { dx, dy }) => {
     const [x, y] = win.getPosition()
     win.setPosition(Math.round(x + dx), Math.round(y + dy))
+  })
+  ipcMain.on('sapi:set-size', (_e, w, h) => {
+    if (win.isDestroyed()) return
+    const prev = win.isResizable()
+    win.setResizable(true)
+    win.setSize(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)))
+    win.setResizable(prev)
   })
 
   win.on('closed', () => app.quit())

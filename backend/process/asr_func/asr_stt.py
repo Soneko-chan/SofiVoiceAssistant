@@ -43,7 +43,7 @@ def init():
 
 
 def transcribe(wav_bytes, lang_hint="auto"):
-    language = lang_hint if lang_hint in ("ru", "en", "auto", "") else "auto"
+    language = lang_hint if lang_hint in ("ru", "en", "ja", "auto", "") else "auto"
     samples, rate = decode_wav(wav_bytes)
     samples = resample_linear(samples, rate, 16000)
     text = _decode_with(_get(language), samples)

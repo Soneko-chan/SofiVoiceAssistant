@@ -1,3 +1,4 @@
+import ctypes
 import os
 import subprocess
 import sys
@@ -27,7 +28,46 @@ LOOPS = {
 }
 
 name = sys.argv[1]
+
+LOCK_DIR = os.path.join(BACKEND, ".run")
+LOCK_FILE = os.path.join(LOCK_DIR, name + ".pid")
+
+
+def _pid_alive(pid):
+    """Windows-friendly process existence check (os.kill(pid, 0) is NOT an existence probe here)."""
+    # PROCESS_QUERY_LIMITED_INFORMATION
+    handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        ctypes.windll.kernel32.CloseHandle(handle)
+
+
+def acquire_lock():
+    """One supervisor instance per role; refuse instead of spawning twin watchers."""
+    try:
+        os.makedirs(LOCK_DIR, exist_ok=True)
+        if os.path.exists(LOCK_FILE):
+            try:
+                with open(LOCK_FILE, "r") as f:
+                    old = int(f.read().strip())
+            except Exception:
+                old = -1
+            if old > 0 and _pid_alive(old):
+                sys.stderr.write("supervisor %r already running (pid %d); exit\n" % (name, old))
+                sys.exit(0)
+        with open(LOCK_FILE, "w") as f:
+            f.write(str(os.getpid()))
+    except Exception as e:
+        sys.stderr.write("lock acquire failed for %r: %s\n" % (name, e))
+
+
 cwd, cmdline, delay = LOOPS[name]
+acquire_lock()
 env = dict(os.environ)
 env["PYTHONUTF8"] = "1"
 env["PYTHONIOENCODING"] = "utf-8"

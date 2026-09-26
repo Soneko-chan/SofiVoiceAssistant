@@ -31,6 +31,21 @@ export async function chatWithAudio(wavBlob, lang) {
   return r.json()
 }
 
+export async function tutorText(text, lang) {
+  const r = await fetch(`${backendUrl()}/api/tutor/text`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, lang: lang || 'auto' }),
+    signal: AbortSignal.timeout(600000),
+  })
+  if (!r.ok) {
+    let detail = `HTTP ${r.status}`
+    try { detail = (await r.json()).detail || detail } catch {}
+    throw new Error(detail)
+  }
+  return r.json()
+}
+
 export async function wakePoll() {
   try {
     const r = await fetch(`${backendUrl()}/api/wake/poll`, { signal: AbortSignal.timeout(1500) })

@@ -31,8 +31,17 @@ with open(BASE / "character_config.yaml", "r", encoding="utf-8") as f:
     char = yaml.safe_load(f)
 
 
+# SOFI_DATA_ROOT: single root for all external model/voice assets (Voices/, Piper/, vosk-model-*).
+# Relative paths in .env are resolved against it; absolute paths are used as-is.
+DATA_ROOT = Path(os.environ.get("SOFI_DATA_ROOT", str(BASE.parent))).expanduser()
+
+
 def _path(key, default=""):
-    return Path(os.environ.get(key, default)).expanduser()
+    raw = (os.environ.get(key, default) or "").strip()
+    if not raw:
+        return Path("")
+    p = Path(raw).expanduser()
+    return p if p.is_absolute() else (DATA_ROOT / p)
 
 
 # STT (sherpa-onnx whisper, offline int8)
@@ -46,14 +55,23 @@ STT_NUM_THREADS = int(os.environ.get("STT_NUM_THREADS", "4"))
 
 # TTS primary (GPT-SoVITS) + fallback (Piper)
 GPT_SOVITS_URL = os.environ.get("GPT_SOVITS_URL", "http://127.0.0.1:9880").rstrip("/")
-SOVITS_REF_AUDIO_PATH = _path("SOVITS_REF_AUDIO_PATH")
+# Voice identity sample lives INSIDE the repo (backend/samples, gitignored) -> resolve against BASE,
+# NOT against SOFI_DATA_ROOT like the external models.
+_raw_ref = (os.environ.get("SOVITS_REF_AUDIO_PATH", "samples/sofi_ref.wav") or "").strip()
+SOVITS_REF_AUDIO_PATH = Path(_raw_ref).expanduser() if _raw_ref else Path("")
+if SOVITS_REF_AUDIO_PATH and not SOVITS_REF_AUDIO_PATH.is_absolute():
+    SOVITS_REF_AUDIO_PATH = BASE / SOVITS_REF_AUDIO_PATH
 SOVITS_PROMPT_LANG = char["sovits_ping_config"].get("prompt_lang", "en")
 SOVITS_PROMPT_TEXT = char["sovits_ping_config"].get("prompt_text", "")
 SOVITS_TIMEOUT = float(os.environ.get("SOVITS_TIMEOUT", "330"))
+# Pre-compile GPT-SoVITS models in the background so the FIRST EN chat is already fast.
+GPT_SOVITS_WARMUP = os.environ.get("GPT_SOVITS_WARMUP", "1").lower() != "0"
 PIPER_BIN = _path("PIPER_BIN")
 PIPER_VOICE_RU = _path("PIPER_VOICE_RU")
 PIPER_VOICE_EN = _path("PIPER_VOICE_EN")
 PIPER_TIMEOUT = float(os.environ.get("PIPER_TIMEOUT", "60"))
+# ffmpeg used to decode exotic mic/voice uploads; set SOFI_FFMPEG to an absolute path if not on PATH.
+FFMPEG_BIN = os.environ.get("SOFI_FFMPEG", "ffmpeg")
 
 # LLM (Ollama)
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")
@@ -63,8 +81,42 @@ CONTEXT_TURNS = int(char.get("llm", {}).get("context_turns", 20))
 HISTORY_FILE = BASE / char.get("history_file", "chat_history.json")
 SYSTEM_PROMPT = char["presets"]["sofi"]["system_prompt"].strip()
 
+# Japanese Teacher module (branch JapaneseTeacher)
+TUTOR_HISTORY_FILE = Path(os.environ.get("TUTOR_HISTORY_FILE", str(BASE / "tutor_history.json")))
+TUTOR_CONTEXT_TURNS = int(os.environ.get("TUTOR_CONTEXT_TURNS", "16"))
+
 # Vosk wake (optional, runs in a SEPARATE process: wake_process.py + wake_supervisor.cmd)
 WAKE_ENABLED = os.environ.get("WAKE_ENABLED", "false").lower() == "true"
 WAKE_WORDS = [w.strip().lower() for w in os.environ.get("WAKE_WORDS", "sofi").split(",")]
 VOSK_DIR = _path("VOSK_DIR", "")
 WAKE_TOKEN = os.environ.get("WAKE_TOKEN", "")
+
+
+_EXTERNAL = {
+    "PIPER_BIN": PIPER_BIN,
+    "PIPER_VOICE_RU": PIPER_VOICE_RU,
+    "PIPER_VOICE_EN": PIPER_VOICE_EN,
+    "WHISPER_STT_ENCODER": WHISPER_ENCODER,
+    "WHISPER_STT_DECODER": WHISPER_DECODER,
+    "WHISPER_STT_TOKENS": WHISPER_TOKENS,
+    "VOSK_DIR": VOSK_DIR,
+    "SOVITS_REF_AUDIO_PATH": SOVITS_REF_AUDIO_PATH,
+}
+
+
+def log_missing_assets():
+    """Report external model/voice paths that are empty or missing on disk (first-run help)."""
+    missing = []
+    for k, v in _EXTERNAL.items():
+        if not v.is_absolute() or not v.exists():
+            missing.append(f"  {k}: {v}")
+    if missing:
+        log.warning(
+            "MISSING ASSET PATHS (first run? check backend/.env + SOFI_DATA_ROOT, "
+            "see README 'Assets you still need'):\n" + "\n".join(missing)
+        )
+    else:
+        log.info("all external assets found (SOFI_DATA_ROOT=%s)", DATA_ROOT)
+
+
+log_missing_assets()

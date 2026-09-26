@@ -92,6 +92,16 @@ function endVoiceRecord() {
       </div>
 
       <div class="settings-row">
+        <span>{{ T().size }}</span>
+        <input
+          type="range" min="0.5" max="1" step="0.05"
+          :value="settings.size"
+          @input="emit('change', { size: Number($event.target.value) })"
+        />
+        <span class="size-val">{{ Math.round(settings.size * 100) }}%</span>
+      </div>
+
+      <div class="settings-row">
         <span>{{ T().alwaysTop }}</span>
         <input
           type="checkbox"
@@ -161,19 +171,26 @@ function endVoiceRecord() {
 
 <style scoped>
 .backend-input {
-  width: 150px;
+  width: calc(var(--s) * 150px);
+}
+.size-val {
+  min-width: calc(var(--s) * 44px);
+  text-align: right;
+  font-size: calc(var(--s) * 13px);
+  color: #7a4a1d;
+  font-weight: 600;
 }
 .quit-row {
   justify-content: center;
 }
 .quit {
-  font-size: 13px;
-  padding: 6px 14px;
+  font-size: calc(var(--s) * 13px);
+  padding: calc(var(--s) * 6px) calc(var(--s) * 14px);
 }
 .close {
-  width: 24px;
-  height: 24px;
-  font-size: 14px;
+  width: calc(var(--s) * 24px);
+  height: calc(var(--s) * 24px);
+  font-size: calc(var(--s) * 14px);
   border-radius: 50%;
   border: none;
   background: #ffdfc2;
@@ -181,35 +198,35 @@ function endVoiceRecord() {
   cursor: pointer;
 }
 .voice-box {
-  padding: 12px 14px;
+  padding: calc(var(--s) * 12px) calc(var(--s) * 14px);
   border-bottom: 1px solid #f8eadd;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: calc(var(--s) * 8px);
 }
 .voice-title {
   font-weight: 600;
   color: #7a4a1d;
-  font-size: 14px;
+  font-size: calc(var(--s) * 14px);
 }
 .voice-meta {
-  font-size: 13px;
+  font-size: calc(var(--s) * 13px);
   color: #4a2f1a;
 }
 .voice-text {
   font-style: italic;
   color: #7a5c3a;
-  font-size: 12px;
-  margin-top: 4px;
+  font-size: calc(var(--s) * 12px);
+  margin-top: calc(var(--s) * 4px);
 }
 .voice-actions {
   display: flex;
-  gap: 8px;
+  gap: calc(var(--s) * 8px);
   align-items: center;
 }
 .voice-btn {
-  font-size: 14px;
-  padding: 8px 14px;
+  font-size: calc(var(--s) * 14px);
+  padding: calc(var(--s) * 8px) calc(var(--s) * 14px);
 }
 .voice-btn.recording {
   background: #ff7a85;
@@ -217,12 +234,12 @@ function endVoiceRecord() {
   color: #fff;
 }
 .voice-status {
-  font-size: 13px;
+  font-size: calc(var(--s) * 13px);
   color: #3d6a3a;
   white-space: pre-line;
 }
 .voice-hint {
-  font-size: 12px;
+  font-size: calc(var(--s) * 12px);
   color: #9a7a58;
 }
 .pop-enter-active,

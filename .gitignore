@@ -19,9 +19,12 @@ __pycache__/
 *.pyc
 backend/.venv/
 backend/chat_history.json
+backend/tutor_history.json
 backend/.env
 backend/samples/
 backend/*.log
+backend/.run/
+.run/
 
 # node
 node_modules/

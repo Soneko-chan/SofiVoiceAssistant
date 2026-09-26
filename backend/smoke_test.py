@@ -8,10 +8,14 @@ import time
 from pathlib import Path
 
 import requests
+from dotenv import load_dotenv
+
+import config as cfg
 
 URL = os.environ.get("SOFI_BACKEND", "http://127.0.0.1:8000").rstrip("/")
 BASE = Path(__file__).resolve().parent
-TOKEN = os.environ.get("WAKE_TOKEN", "sofi-wake-4f9c2e7b1a86d5f3")
+load_dotenv(BASE / ".env")
+TOKEN = os.environ.get("WAKE_TOKEN", "")
 
 RESULTS = []
 
@@ -29,7 +33,7 @@ def make_ru_sample():
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     p = subprocess.run(
-        ["D:/SonekoPet/Piper/piper.exe", "--model", "D:/SonekoPet/Voices/ru_RU-irina-medium.onnx",
+        [str(cfg.PIPER_BIN), "--model", str(cfg.PIPER_VOICE_RU),
          "--output_raw", "--output_file", "-"],
         input="Сенпай, тест системы, ня.".encode("utf-8"),
         capture_output=True,
@@ -123,6 +127,28 @@ def main():
                status.read_text(encoding="utf-8", errors="replace").strip() if status.exists() else "no status")
     else:
         report("voice drop (auto-analyze & apply)", False, "no sofi_ref.wav")
+
+    # 6. Japanese Teacher: text roundtrip (trigger -> lesson -> stop)
+    try:
+        r1 = requests.post(f"{URL}/api/tutor/text", json={"text": "Let's learn Japanese", "lang": "auto"}, timeout=300)
+        d1 = r1.json()
+        ok1 = r1.status_code == 200 and d1.get("mode") == "tutor" and d1.get("action") == "start" and d1.get("japanese")
+
+        r2 = requests.post(f"{URL}/api/tutor/text", json={"text": "昨日、友達と映画を見に行きました。", "lang": "ja"}, timeout=300)
+        d2 = r2.json()
+        spoken_clean = "[" not in d2.get("japanese", "") and "(" not in d2.get("japanese", "")
+        ok2 = r2.status_code == 200 and d2.get("mode") == "tutor" and d2.get("action") == "lesson" \
+            and d2.get("japanese") and spoken_clean
+
+        r3 = requests.post(f"{URL}/api/tutor/text", json={"text": "stop", "lang": "ja"}, timeout=300)
+        ok3 = r3.status_code == 200 and r3.json().get("action") == "stop"
+
+        report("tutor text (start->lesson->stop)", ok1 and ok2 and ok3,
+               f"start_ja='{d1.get('japanese', '')[:30]}' lesson_ja='{d2.get('japanese', '')[:30]}' "
+               f"romaji='{d2.get('romaji', '')[:36]}' en='{d2.get('translation', '')[:30]}' "
+               f"spoken_clean={spoken_clean}")
+    except Exception as e:
+        report("tutor text (start->lesson->stop)", False, str(e))
 
     # summary
     passed = sum(1 for _, ok, _ in RESULTS if ok)

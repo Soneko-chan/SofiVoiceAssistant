@@ -11,6 +11,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 import config as cfg
+import japanese_tutor
 import lip_sync
 from config import log
 
@@ -44,12 +45,39 @@ async def lifespan(app):
     threading.Thread(target=_warmup, daemon=True).start()
     threading.Thread(target=_watch_voice_drop, daemon=True).start()
     threading.Thread(target=_preload_llm, daemon=True).start()
+    threading.Thread(target=_warmup_tts, daemon=True).start()
     yield
 
 
 def _preload_llm():
     from process.llm_funcs import llm_ollama
     llm_ollama.warmup()
+
+
+def _warmup_tts():
+    """Pre-compile GPT-SoVITS models (PNG prompt etc.) so the first EN chat is instantly fast."""
+    from config import GPT_SOVITS_WARMUP
+    if not GPT_SOVITS_WARMUP:
+        return
+    from process.tts_func import sovits_ping
+    t0 = time.time()
+    for _ in range(60):
+        if sovits_ping.ready():
+            break
+        time.sleep(2)
+    else:
+        log.warning("TTS warmup skipped: GPT-SoVITS not up within 120s")
+        return
+    text = cfg.SOVITS_PROMPT_TEXT or "Sofi here."
+    lang = cfg.SOVITS_PROMPT_LANG if cfg.SOVITS_PROMPT_TEXT else "en"
+    try:
+        out = sovits_ping.synthesize(text, lang)
+        tmp = cfg.BASE / "samples" / "_warmup.wav"
+        tmp.write_bytes(out)
+        tmp.unlink(missing_ok=True)
+        log.info("TTS warmed in %.1fs (%d bytes)", time.time() - t0, len(out))
+    except Exception as e:
+        log.warning("TTS warmup failed: %s", e)
 
 
 app = FastAPI(title="Sofi Backend", lifespan=lifespan)
@@ -93,6 +121,51 @@ async def wake_push(request: Request):
     return {"ok": True}
 
 
+def _audio_b64(wav):
+    return ("data:audio/wav;base64," + base64.b64encode(wav).decode()) if wav else ""
+
+
+def _tutor_response(tutor, user_text):
+    """Build the /api/chat|/api/tutor/text payload.
+
+    TTS voices ONLY the pure Japanese reply (`japanese`). Romaji + English
+    translation are display-only annotations; labels never reach text or TTS.
+    """
+    from process.tts_func import tts_engine
+    spoken = (tutor.get("japanese") or "").strip()
+    full = " ".join(part for part in [
+        spoken,
+        f"({tutor['romaji']})" if tutor.get("romaji") else "",
+        f"({tutor['translation']})" if tutor.get("translation") else "",
+    ] if part).strip()
+    display = full
+    if tutor["action"] == "start":
+        display = full + "\n" + japanese_tutor.START_EN_HINT
+    elif tutor["action"] == "stop":
+        display = full + "\n" + japanese_tutor.STOP_EN_HINT
+    elif not spoken:
+        display = "ごめんね、もう一度言ってみてください！\n(my brain is offline, try again)"
+    wav = None
+    if spoken:
+        try:
+            wav = tts_engine.synthesize(spoken, "ja")
+        except Exception as e:
+            log.warning("tutor TTS failed: %s", e)
+    return {
+        "user_text": user_text,
+        "assistant_text": display,
+        "audio_base64": _audio_b64(wav),
+        "lip_params": lip_sync.lip_params(wav) if wav else [],
+        "mode": "tutor",
+        "action": tutor.get("action", "lesson"),
+        "japanese": spoken,
+        "romaji": tutor.get("romaji", "") or "",
+        "translation": tutor.get("translation", "") or "",
+        "correction": tutor.get("correction", "") or "",
+        "question": tutor.get("question", "") or "",
+    }
+
+
 def _save_voice_meta(prompt_text, prompt_lang):
     import yaml as _yaml
     p = cfg.BASE / "character_config.yaml"
@@ -103,18 +176,7 @@ def _save_voice_meta(prompt_text, prompt_lang):
 
 
 def _ffmpeg_hint():
-    import shutil
-
-    exe = shutil.which("ffmpeg")
-    if exe:
-        return exe
-    candidates = [
-        r"C:\Users\Soneko\AppData\Local\Microsoft\WinGet\Packages\BtbN.FFmpeg.GPL.Shared.9.0_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-n9.0.1-11-ge47273f4d9-win64-gpl-shared-9.0\bin\ffmpeg.exe",
-    ]
-    for c in candidates:
-        if Path(c).exists():
-            return c
-    return "ffmpeg"
+    return cfg.FFMPEG_BIN
 
 
 def _decode_with_ffmpeg(raw: bytes):
@@ -251,18 +313,37 @@ async def chat(audio: UploadFile = File(...), lang: str = Form("auto")):
         log.info("chat lang=%s bytes=%s speech_frac=%.4f", lang, len(raw), _frac)
 
         if _frac < 0.002:
-            short = "Не расслышала, сенпай~" if lang != "en" else "Didn't catch that, senpai~"
-            return {"user_text": "", "assistant_text": short, "audio_base64": "", "lip_params": []}
+            short = "Didn't catch that, senpai~"
+            short_ja = "ごめんね、聞き取れなかったよ～"
+            return {"user_text": "", "assistant_text": short_ja if not lang or lang == "ja" else short,
+                    "audio_base64": "", "lip_params": [], "mode": "chat", "action": None,
+                    "japanese": "", "correction": "", "question": ""}
 
-        user_text = asr_stt.transcribe(raw, lang)
-        log.info("chat transcribed lang=%s text=%r len=%s", lang, user_text[:120], len(raw))
+        stt_lang = "ja" if japanese_tutor.active() else lang
+        user_text = asr_stt.transcribe(raw, stt_lang)
+        log.info("chat transcribed stt_lang=%s text=%r len=%s", stt_lang, user_text[:120], len(raw))
 
         if len(user_text.strip()) < 2:
-            short = "Не расслышала, сенпай~" if lang != "en" else "Didn't catch that, senpai~"
-            return {"user_text": "", "assistant_text": short, "audio_base64": "", "lip_params": []}
+            short = "Didn't catch that, senpai~"
+            short_ja = "ごめんね、聞き取れなかったよ～"
+            return {"user_text": "", "assistant_text": short_ja if stt_lang == "ja" else short,
+                    "audio_base64": "", "lip_params": [], "mode": "chat", "action": None,
+                    "japanese": "", "correction": "", "question": ""}
+
+        tutor = japanese_tutor.handle(user_text)
+        if tutor:
+            return _tutor_response(tutor, user_text)
 
         from process.llm_funcs import llm_ollama
-        assistant_text = llm_ollama.llm_response(user_text, lang)
+        try:
+            assistant_text = llm_ollama.llm_response(user_text, lang)
+        except Exception as e:
+            log.error("LLM unavailable, canned reply (%s): %s", lang, e)
+            assistant_text = (
+                "Прости, сенпай~ мой мозг сейчас не со мной. Попробуй ещё раз через минутку~"
+                if lang != "en" else
+                "Sorry, senpai~ my brain is offline right now. Try again in a minute~"
+            )
 
         from process.tts_func import tts_engine
         wav = tts_engine.synthesize(assistant_text, lang)
@@ -270,11 +351,55 @@ async def chat(audio: UploadFile = File(...), lang: str = Form("auto")):
         return {
             "user_text": user_text,
             "assistant_text": assistant_text,
-            "audio_base64": ("data:audio/wav;base64," + base64.b64encode(wav).decode()) if wav else "",
+            "audio_base64": _audio_b64(wav),
             "lip_params": lip_sync.lip_params(wav) if wav else [],
+            "mode": "chat",
+            "action": None,
+            "japanese": "",
+            "correction": "",
+            "question": "",
         }
     except HTTPException:
         raise
     except Exception as e:
         log.exception("chat request failed")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/tutor/text")
+async def tutor_text(request: Request):
+    """Text path (typed input). Routes into the tutor when a lesson starts/runs."""
+    body = await request.json()
+    text = (body.get("text") or "").strip()
+    lang = body.get("lang") or "auto"
+    if not text:
+        raise HTTPException(status_code=422, detail="empty text")
+
+    tutor = japanese_tutor.handle(text)
+    if tutor:
+        return _tutor_response(tutor, text)
+
+    from process.llm_funcs import llm_ollama
+    try:
+        assistant_text = llm_ollama.llm_response(text, lang)
+    except Exception as e:
+        log.error("text LLM unavailable (%s): %s", lang, e)
+        assistant_text = (
+            "Прости, сенпай~ мой мозг сейчас не со мной. Попробуй ещё раз через минутку~"
+            if lang != "en" else
+            "Sorry, senpai~ my brain is offline right now. Try again in a minute~"
+        )
+
+    from process.tts_func import tts_engine
+    wav = tts_engine.synthesize(assistant_text, lang)
+    return {
+        "user_text": text,
+        "assistant_text": assistant_text,
+        "audio_base64": _audio_b64(wav),
+        "lip_params": lip_sync.lip_params(wav) if wav else [],
+        "mode": "chat",
+        "action": None,
+        "japanese": "",
+        "correction": "",
+        "question": "",
+    }
