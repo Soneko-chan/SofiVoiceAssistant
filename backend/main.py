@@ -298,6 +298,9 @@ async def voice_set_ref(audio: UploadFile = File(...)):
 @app.post("/api/chat")
 async def chat(audio: UploadFile = File(...), lang: str = Form("auto")):
     try:
+        if lang in ("ru", "en") and japanese_tutor.active():
+            log.info("tutor: explicit lang %r overrides active lesson; lesson exited", lang)
+            japanese_tutor.reset()
         if not _stt_ready:
             raise HTTPException(status_code=503, detail="STT is still loading, try again in a moment")
         raw = await audio.read()
@@ -319,7 +322,7 @@ async def chat(audio: UploadFile = File(...), lang: str = Form("auto")):
                     "audio_base64": "", "lip_params": [], "mode": "chat", "action": None,
                     "japanese": "", "correction": "", "question": ""}
 
-        stt_lang = "ja" if japanese_tutor.active() else lang
+        stt_lang = "ja" if japanese_tutor.active() and lang not in ("ru", "en") else lang
         user_text = asr_stt.transcribe(raw, stt_lang)
         log.info("chat transcribed stt_lang=%s text=%r len=%s", stt_lang, user_text[:120], len(raw))
 
@@ -374,6 +377,9 @@ async def tutor_text(request: Request):
     lang = body.get("lang") or "auto"
     if not text:
         raise HTTPException(status_code=422, detail="empty text")
+    if lang in ("ru", "en") and japanese_tutor.active():
+        log.info("tutor: explicit lang %r overrides active lesson; lesson exited", lang)
+        japanese_tutor.reset()
 
     tutor = japanese_tutor.handle(text)
     if tutor:

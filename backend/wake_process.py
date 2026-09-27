@@ -1,7 +1,9 @@
 """Standalone Vosk wake-word listener (ISOLATED process: a crash here must never take down the API).
 
 Posts events to the backend via POST /api/wake/push. Restart automatically by wake_supervisor.cmd.
-Wake matching is fuzzy (sound-alikes like 'sonia'/'sofia' count as 'sofi').
+Wake matching: exact wake word anywhere; fuzzy sound-alikes ('sofy'/'sofia') only in
+very short utterances (<=3 words) or at the START of a longer phrase. Gated by
+first-letter + token-length checks that kill the 'so'/'of'/'if' spam.
 """
 import difflib
 import json
@@ -28,16 +30,42 @@ if _RAW_DIR and not os.path.isabs(_RAW_DIR):
 MODEL_DIR = _RAW_DIR
 WORDS = [w.strip().lower() for w in os.environ.get("WAKE_WORDS", "sofi").split(",")]
 
+MATCH_RATIO = float(os.environ.get("WAKE_MATCH_RATIO", "0.6"))
+TRIGGER_GAP = float(os.environ.get("WAKE_TRIGGER_COOLDOWN", "5.0"))
+DEBUG = os.environ.get("WAKE_DEBUG", "").lower() in ("1", "true", "yes")
 
-def is_wake(text):
-    """Exact or sound-alike match against wake words (Vosk mishears 'sofi' as 'sonia'/'sofia')."""
-    tokens = [t for t in re.findall(r"[a-z']+", (text or "").lower())]
+
+def _tokens(text):
+    return [t for t in re.findall(r"[a-z']+", (text or "").lower())]
+
+
+def _similar(a, b):
+    if a[:1] != b[:1]:
+        return 0.0
+    if len(a) < len(b) - 1 or len(a) > len(b) + 2:
+        return 0.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def is_wake(text, tokens=None):
+    """Exact wake word, or a close sound-alike gated against the false-positive flood.
+
+    The old 0.6-fuzzy on ANY token waked on 'so'/'of'/'if' (mid-sentence, ratio ~0.66);
+    the length + first-letter + short/start-position guards below are what fix that.
+    """
+    tokens = tokens if tokens is not None else _tokens(text)
     for t in tokens:
         for w in WORDS:
             if t == w:
                 return True
-            if difflib.SequenceMatcher(None, t, w).ratio() >= 0.6:
+    short = len(tokens) <= 3
+    for i, t in enumerate(tokens):
+        for w in WORDS:
+            r = _similar(t, w)
+            if r >= MATCH_RATIO and (short or i == 0):
                 return True
+            if DEBUG and 0.45 <= r < MATCH_RATIO:
+                sys.stderr.write("wake near-miss %r vs %r = %.2f\n" % (t, w, r))
     return False
 
 
@@ -62,9 +90,10 @@ def main():
     model = Model(MODEL_DIR)
     rec = KaldiRecognizer(model, 16000)
     last = 0.0
+    last_trigger = 0.0
 
     def callback(indata, frames, time_info, status):
-        nonlocal last
+        nonlocal last, last_trigger
         if status:
             return
         if rec.AcceptWaveform(bytes(indata)):
@@ -73,9 +102,15 @@ def main():
                 return
             last = time.time()
             print("heard:", text, flush=True)
-            if is_wake(text):
-                print("WAKE TRIGGERED:", text, flush=True)
-                push({"woken": True, "command": text})
+            if not is_wake(text):
+                return
+            now = time.time()
+            if now - last_trigger < TRIGGER_GAP:
+                print("wake suppressed (cooldown %ss):" % TRIGGER_GAP, text, flush=True)
+                return
+            last_trigger = now
+            print("WAKE TRIGGERED:", text, flush=True)
+            push({"woken": True, "command": text})
 
     with sd.InputStream(
         samplerate=16000,

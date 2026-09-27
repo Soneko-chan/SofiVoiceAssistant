@@ -75,6 +75,8 @@ FFMPEG_BIN = os.environ.get("SOFI_FFMPEG", "ffmpeg")
 
 # LLM (Ollama)
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+# Keep the loaded model only briefly (minutes) so big GGUF (7b = ~4.7 GB) is unloaded when idle.
+OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "3m")
 LLM_MODEL_ORDER = [m.strip() for m in os.environ.get("LLM_MODEL_ORDER", "llama3.2:3b,llama3.2:1b").split(",") if m.strip()]
 LLM_TEMPERATURE = float(os.environ.get("LLM_TEMPERATURE", "0.7"))
 CONTEXT_TURNS = int(char.get("llm", {}).get("context_turns", 20))

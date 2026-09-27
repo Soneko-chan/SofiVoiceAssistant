@@ -4,7 +4,8 @@ import re
 import time
 import requests
 
-from config import (CONTEXT_TURNS, HISTORY_FILE, LLM_MODEL_ORDER, LLM_TEMPERATURE, OLLAMA_URL, SYSTEM_PROMPT, log)
+from config import (CONTEXT_TURNS, HISTORY_FILE, LLM_MODEL_ORDER, LLM_TEMPERATURE, OLLAMA_URL,
+                    OLLAMA_KEEP_ALIVE, SYSTEM_PROMPT, log)
 
 _model = None
 
@@ -94,6 +95,7 @@ def _enforce_language(text, lang, user_input, model):
 def _post(prompt, model, max_tokens=110, temperature=None):
     body = {"model": model, "prompt": prompt, "stream": False,
             "think": False,  # qwen3 chain-of-thought eats the whole num_predict budget; disable for chat.
+            "keep_alive": OLLAMA_KEEP_ALIVE,  # unload big GGUF shortly after idle
             "temperature": LLM_TEMPERATURE if temperature is None else temperature,
             "options": {"num_ctx": 4096, "num_predict": int(max_tokens)}}
     r = requests.post(f"{OLLAMA_URL}/api/generate", json=body, timeout=180)

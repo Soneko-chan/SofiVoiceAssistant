@@ -71,6 +71,11 @@ acquire_lock()
 env = dict(os.environ)
 env["PYTHONUTF8"] = "1"
 env["PYTHONIOENCODING"] = "utf-8"
+if name == "sovits":
+    # Torch allocates a per-thread arena for each CPU core (22 here). Capping threads
+    # keeps GPT-SoVITS resident memory and CPU contention well below the ceiling.
+    env["OMP_NUM_THREADS"] = "8"
+    env["MKL_NUM_THREADS"] = "8"
 CREATE_NO_WINDOW = 0x08000000
 
 while True:

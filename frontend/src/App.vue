@@ -103,7 +103,12 @@ onBeforeUnmount(() => {
 
 function updateSettings(patch) {
   Object.assign(settings, patch)
-  if (patch.lang !== undefined) localStorage.setItem('sofi.lang', patch.lang)
+  if (patch.lang !== undefined) {
+    localStorage.setItem('sofi.lang', patch.lang)
+    if ((patch.lang === 'ru' || patch.lang === 'en') && tutorOn.value) {
+      tutorOn.value = false
+    }
+  }
   if (patch.volume !== undefined) localStorage.setItem('sofi.volume', String(patch.volume))
   if (patch.size !== undefined) {
     settings.size = clampSize(patch.size)

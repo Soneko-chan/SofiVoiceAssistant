@@ -1,12 +1,21 @@
-"""sherpa-onnx whisper STT (local int8 models, offline). Recognizers cached per language."""
+"""sherpa-onnx whisper STT (local int8 models, offline).
+
+Each language spawns its OWN full model copy in RAM, so recognizers are cached
+with an LRU cap: only the last 2 used languages stay loaded.
+"""
+from collections import OrderedDict
+
 import sherpa_onnx
 
 from config import (STT_NUM_THREADS, WHISPER_DECODER, WHISPER_ENCODER, WHISPER_TOKENS,
                     WHISPER_MEDIUM_ENCODER, WHISPER_MEDIUM_DECODER, WHISPER_MEDIUM_TOKENS, log)
 from process.wav_utils import decode_wav, resample_linear
 
-_recognizers = {}
-_fallback = {}
+_MAX_CACHE = 2            # primary whisper-small instances alive at once
+_MAX_FALLBACK_CACHE = 1   # medium re-check is heavy; keep at most one
+
+_recognizers = OrderedDict()
+_fallback = OrderedDict()
 
 
 def _make_model(encoder, decoder, tokens, language):
@@ -24,7 +33,11 @@ def _make_model(encoder, decoder, tokens, language):
 def _get(language):
     if language not in _recognizers:
         log.info("Loading STT %s (lang=%s)", WHISPER_TOKENS.stem, language)
+        if len(_recognizers) >= _MAX_CACHE:
+            _, dropped = _recognizers.popitem()  # evict least recently used (first in) copy
+            log.info("STT cache full; evicted lang=%r to save RAM", dropped)
         _recognizers[language] = _make_model(WHISPER_ENCODER, WHISPER_DECODER, WHISPER_TOKENS, language)
+    _recognizers.move_to_end(language)
     return _recognizers[language]
 
 
@@ -33,7 +46,10 @@ def _get_fallback(language):
         return None
     if language not in _fallback:
         log.info("Loading STT %s (fallback, lang=%s)", WHISPER_MEDIUM_TOKENS.stem, language)
+        if len(_fallback) >= _MAX_FALLBACK_CACHE:
+            _fallback.popitem()
         _fallback[language] = _make_model(WHISPER_MEDIUM_ENCODER, WHISPER_MEDIUM_DECODER, WHISPER_MEDIUM_TOKENS, language)
+    _fallback.move_to_end(language)
     return _fallback[language]
 
 

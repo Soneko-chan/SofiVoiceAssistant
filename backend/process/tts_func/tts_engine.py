@@ -1,12 +1,34 @@
 """TTS dispatch. Language routing: RU(cyrillic) -> Piper; en/zh/ja/yue/ko -> GPT-SoVITS PRIMARY with Piper auto-fallback."""
+import re
 import time
 
 from config import log
 
 SOFITS_LANGS = {"zh", "ja", "ko", "yue"}
 
+_CAST = [
+    (re.compile(r"\*{1,2}([^*\n]+)\*{1,2}"), r"\1"),
+    (re.compile(r"_{1,2}([^_\n]+)_{1,2}"), r"\1"),
+    (re.compile(r"`+"), " "),
+    (re.compile(r"(?m)^\s*[#]{1,6}\s*"), ""),
+    (re.compile(r"(?m)^\s*[-*•·]\s*"), ""),
+    (re.compile(r"\[[A-Z][A-Za-z_ \-]{1,40}\]:?"), " "),
+    (re.compile(r"(?<=\s)[-–—*_~•·]{1,3}(?=\s)"), " "),
+    (re.compile(r"\s*[*_~#]\s*"), " "),
+    (re.compile(r"\s+"), " "),
+]
+
 _last_backend = "none"
 _last_latency = 0.0
+
+
+def _tts_clean(text):
+    """Strip markdown/formatting glyphs that TTS would read literally ('-' '*' '**' bullets, labels)."""
+    if not text:
+        return text
+    for pat, rep in _CAST:
+        text = pat.sub(rep, text)
+    return text.strip(" -")
 
 
 def detect_lang(text):
@@ -65,6 +87,9 @@ def _piper(text, piper_lang):
 
 
 def synthesize(text, lang_hint="auto"):
+    text = _tts_clean(text or "")
+    if not text:
+        return None
     sovits_lang, piper_lang = _route(text, lang_hint)
     if piper_lang:
         return _piper(text, piper_lang)
