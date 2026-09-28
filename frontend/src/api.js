@@ -22,7 +22,7 @@ export async function chatWithAudio(wavBlob, lang) {
   const fd = new FormData()
   fd.append('audio', wavBlob, 'speech.wav')
   fd.append('lang', lang || 'auto')
-  const r = await fetch(`${backendUrl()}/api/chat`, { method: 'POST', body: fd, signal: AbortSignal.timeout(600000) })
+  const r = await fetch(`${backendUrl()}/api/chat`, { method: 'POST', body: fd, signal: AbortSignal.timeout(240000) })
   if (!r.ok) {
     let detail = `HTTP ${r.status}`
     try { detail = (await r.json()).detail || detail } catch {}
@@ -36,7 +36,7 @@ export async function tutorText(text, lang) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, lang: lang || 'auto' }),
-    signal: AbortSignal.timeout(600000),
+    signal: AbortSignal.timeout(240000),
   })
   if (!r.ok) {
     let detail = `HTTP ${r.status}`

@@ -55,6 +55,12 @@ STT_NUM_THREADS = int(os.environ.get("STT_NUM_THREADS", "4"))
 
 # TTS primary (GPT-SoVITS) + fallback (Piper)
 GPT_SOVITS_URL = os.environ.get("GPT_SOVITS_URL", "http://127.0.0.1:9880").rstrip("/")
+# GPT-SoVITS idle sleep (minutes): its supervisor tree is stopped after this much
+# inactivity to reclaim ~3.5 GB (torch fp32), and lazily re-spawned on the next
+# EN/zh/ja/ko/yue request. 0 disables sleeping (always on).
+SOVITS_IDLE_SLEEP_MIN = float(os.environ.get("SOVITS_IDLE_SLEEP_MIN", "15"))
+# How long to wait for a sleeping GPT-SoVITS to come back before giving up to Piper.
+SOVITS_SPIN_MAX_WAIT = float(os.environ.get("SOVITS_SPIN_MAX_WAIT", "120"))
 # Voice identity sample lives INSIDE the repo (backend/samples, gitignored) -> resolve against BASE,
 # NOT against SOFI_DATA_ROOT like the external models.
 _raw_ref = (os.environ.get("SOVITS_REF_AUDIO_PATH", "samples/sofi_ref.wav") or "").strip()
@@ -75,9 +81,21 @@ FFMPEG_BIN = os.environ.get("SOFI_FFMPEG", "ffmpeg")
 
 # LLM (Ollama)
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")
-# Keep the loaded model only briefly (minutes) so big GGUF (7b = ~4.7 GB) is unloaded when idle.
+# Keep idle model for a while so big GGUF (7b = ~4.7 GB) unloads between bursts.
+# The pet's own .env pins it to '-1' (always loaded => instant first reply; freed on quit).
 OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "3m")
-LLM_MODEL_ORDER = [m.strip() for m in os.environ.get("LLM_MODEL_ORDER", "llama3.2:3b,llama3.2:1b").split(",") if m.strip()]
+# Edition decides WHICH model is wired by default (version-specific distributions):
+#   'tutor' -> the powerful model only (7b: quality for JA lessons + translations).
+#   'base'  -> the light chat model only (4b: fast casual chit-chat).
+# An explicit LLM_MODEL_ORDER=... in .env always wins over the per-edition default.
+SOFI_EDITION = (os.environ.get("SOFI_EDITION", "base") or "base").strip().lower()
+_EDITION_MODELS = {
+    "tutor": ["qwen2.5:7b-instruct"],
+    "base": ["qwen3:4b", "llama3.2:3b", "qwen2.5:7b-instruct"],
+}
+_LLM_ENV = (os.environ.get("LLM_MODEL_ORDER", "") or "").strip()
+LLM_MODEL_ORDER = ([m.strip() for m in _LLM_ENV.split(",") if m.strip()]
+                   if _LLM_ENV else _EDITION_MODELS.get(SOFI_EDITION, _EDITION_MODELS["base"]))
 LLM_TEMPERATURE = float(os.environ.get("LLM_TEMPERATURE", "0.7"))
 CONTEXT_TURNS = int(char.get("llm", {}).get("context_turns", 20))
 HISTORY_FILE = BASE / char.get("history_file", "chat_history.json")

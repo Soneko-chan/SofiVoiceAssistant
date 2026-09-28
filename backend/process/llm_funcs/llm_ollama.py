@@ -1,7 +1,11 @@
 """Ollama /api/generate client with riko-style JSON history (capped to last N turns)."""
 import json
+import os
 import re
+import subprocess
 import time
+from pathlib import Path
+
 import requests
 
 from config import (CONTEXT_TURNS, HISTORY_FILE, LLM_MODEL_ORDER, LLM_TEMPERATURE, OLLAMA_URL,
@@ -92,10 +96,23 @@ def _enforce_language(text, lang, user_input, model):
     return _sanitize_homoglyphs(text, lang).strip()
 
 
+def _keep_alive_body():
+    """Ollama accepts -1/0/seconds as NUMBER, only durations as string ('5m').
+
+    A raw '-1' string from .env gets rejected with HTTP 400 ('keep_alive' parse
+    error), so plain integers are de-stringified before the request is built.
+    """
+    raw = str(OLLAMA_KEEP_ALIVE)
+    try:
+        return int(raw)
+    except ValueError:
+        return raw
+
+
 def _post(prompt, model, max_tokens=110, temperature=None):
     body = {"model": model, "prompt": prompt, "stream": False,
             "think": False,  # qwen3 chain-of-thought eats the whole num_predict budget; disable for chat.
-            "keep_alive": OLLAMA_KEEP_ALIVE,  # unload big GGUF shortly after idle
+            "keep_alive": _keep_alive_body(),  # '-' keeps the GGUF hot; 0 unloads it right after.
             "temperature": LLM_TEMPERATURE if temperature is None else temperature,
             "options": {"num_ctx": 4096, "num_predict": int(max_tokens)}}
     r = requests.post(f"{OLLAMA_URL}/api/generate", json=body, timeout=180)
@@ -107,8 +124,68 @@ def _post(prompt, model, max_tokens=110, temperature=None):
         raise RuntimeError("bad ollama response") from e
 
 
-def warmup():
-    """Pre-load the selected LLM so the first user chat isn't stuck on cold load."""
+def _ping(timeout=4.0):
+    try:
+        requests.get(f"{OLLAMA_URL}/api/tags", timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def _find_ollama():
+    """Locate the ollama.exe binary (explicit OLLAMA_BIN, then common install paths)."""
+    exe = os.environ.get("OLLAMA_BIN", "").strip()
+    if exe and Path(exe).exists():
+        return Path(exe)
+    candidates = [Path("C:/Program Files/Ollama/ollama.exe")]
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        candidates.append(Path(local) / "Programs/Ollama/ollama.exe")
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return None
+
+
+def ensure_ollama(timeout=60.0):
+    """Make sure the Ollama server is up; start it detached if it isn't. Returns bool.
+
+    The visible failure the user hit ('my brain is offline') happens because after a
+    reboot Ollama isn't started yet and the backend warmup silently gave up. This
+    heals it: find the binary, spawn `ollama serve` DETACHED (survives the backend),
+    then poll /api/tags until ready.
+    """
+    if _ping():
+        return True
+    exe = _find_ollama()
+    if not exe:
+        log.warning("Ollama down and ollama.exe not found; set OLLAMA_BIN in backend/.env")
+        return False
+    log.info("Ollama not up, launching %s", exe)
+    boot_log = Path(os.environ.get("TEMP", ".")) / "ollama_boot.log"
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    try:
+        with open(boot_log, "ab") as f:
+            subprocess.Popen([str(exe), "serve"], stdout=f, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+    except Exception as e:
+        log.warning("failed to launch Ollama %s: %s", exe, e)
+        return False
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _ping():
+            log.info("Ollama up after %.1fs", time.monotonic() - (deadline - timeout))
+            return True
+        time.sleep(2.0)
+    log.warning("Ollama did not answer within %.0fs", timeout)
+    return False
+
+
+def warmup(timeout=45.0):
+    """Bring the brain online: ensure Ollama runs, then pre-load the selected LLM."""
+    if not ensure_ollama(timeout=timeout):
+        log.warning("LLM warmup skipped: Ollama not available")
+        return
     model = detect_model(force=True)
     if not model:
         return
@@ -170,6 +247,10 @@ def _format_prompt(history):
 def llm_response(user_input, lang="auto", system_prompt=None, history_file=None,
                  context_turns=None, max_tokens=110, temperature=None):
     model = detect_model()
+    if not model:
+        # Self-heal: Ollama may have died mid-session; try to start it once before failing.
+        ensure_ollama(timeout=25)
+        model = detect_model(force=True)
     if not model:
         raise RuntimeError("no Ollama model available")
     system_prompt = system_prompt or SYSTEM_PROMPT

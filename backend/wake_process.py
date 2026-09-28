@@ -1,9 +1,12 @@
 """Standalone Vosk wake-word listener (ISOLATED process: a crash here must never take down the API).
 
 Posts events to the backend via POST /api/wake/push. Restart automatically by wake_supervisor.cmd.
-Wake matching: exact wake word anywhere; fuzzy sound-alikes ('sofy'/'sofia') only in
-very short utterances (<=3 words) or at the START of a longer phrase. Gated by
-first-letter + token-length checks that kill the 'so'/'of'/'if' spam.
+Wake matching scans BOTH the top-1 hypothesis AND up to N best alternatives (SetMaxAlternatives).
+Exact wake word triggers anywhere; fuzzy sound-alikes ('sofia'/'sofy'/'sophie') match at any
+position. The 'so'/'of'/'if' spam is killed not by position but by first-letter + token-length
+guards in _similar(): 2-letter particles never pass, and mid-sentence 'soft'/'sofa' are rare
+enough that position gating was doing more harm (killing real 'sophie'-wise wakes) than good.
+Trace with WAKE_DEBUG=true; 5s TRIGGER_COOLDOWN stops re-trigger spam.
 """
 import difflib
 import json
@@ -48,24 +51,19 @@ def _similar(a, b):
 
 
 def is_wake(text, tokens=None):
-    """Exact wake word, or a close sound-alike gated against the false-positive flood.
+    """Exact wake word, or a close sound-alike -- any token position.
 
-    The old 0.6-fuzzy on ANY token waked on 'so'/'of'/'if' (mid-sentence, ratio ~0.66);
-    the length + first-letter + short/start-position guards below are what fix that.
+    The old 0.6-fuzzy on ANY token waked on 'so'/'of'/'if'; those are killed by
+    _similar()'s length + first-letter gates (2-letter particles never pass),
+    not by position, which is what let real 'sophie'-wise wakes through the cracks.
     """
     tokens = tokens if tokens is not None else _tokens(text)
     for t in tokens:
         for w in WORDS:
             if t == w:
                 return True
-    short = len(tokens) <= 3
-    for i, t in enumerate(tokens):
-        for w in WORDS:
-            r = _similar(t, w)
-            if r >= MATCH_RATIO and (short or i == 0):
+            if _similar(t, w) >= MATCH_RATIO:
                 return True
-            if DEBUG and 0.45 <= r < MATCH_RATIO:
-                sys.stderr.write("wake near-miss %r vs %r = %.2f\n" % (t, w, r))
     return False
 
 
@@ -89,6 +87,7 @@ def main():
         sys.exit(2)
     model = Model(MODEL_DIR)
     rec = KaldiRecognizer(model, 16000)
+    rec.SetMaxAlternatives(5)
     last = 0.0
     last_trigger = 0.0
 
@@ -97,20 +96,37 @@ def main():
         if status:
             return
         if rec.AcceptWaveform(bytes(indata)):
-            text = json.loads(rec.Result()).get("text", "").lower().strip()
-            if not text or time.time() - last < 1.0:
+            res = json.loads(rec.Result())
+            top = (res.get("text") or "").lower().strip()
+            alts = [
+                (a.get("text") or "").lower().strip()
+                for a in res.get("alternatives", [])
+                if (a.get("text") or "").strip()
+            ]
+            texts = [top] + [a for a in alts if a not in (top, "")]
+            if not top and not texts:
+                return
+            if time.time() - last < 1.0:
                 return
             last = time.time()
-            print("heard:", text, flush=True)
-            if not is_wake(text):
+            print("heard:", top or texts[0], flush=True)
+            if DEBUG:
+                for t in [top] + texts:
+                    for tok in _tokens(t):
+                        for w in WORDS:
+                            r = _similar(tok, w)
+                            if 0.3 <= r < MATCH_RATIO:
+                                sys.stderr.write("wake near-miss %r vs %r = %.2f\n" % (tok, w, r))
+            if not any(is_wake(t) for t in [top] + texts):
                 return
+            hit = next(t for t in [top] + texts if is_wake(t))
             now = time.time()
             if now - last_trigger < TRIGGER_GAP:
-                print("wake suppressed (cooldown %ss):" % TRIGGER_GAP, text, flush=True)
+                print("wake suppressed (cooldown %ss):" % TRIGGER_GAP, hit, flush=True)
                 return
             last_trigger = now
-            print("WAKE TRIGGERED:", text, flush=True)
-            push({"woken": True, "command": text})
+            print("WAKE TRIGGERED:", hit, flush=True)
+            push({"woken": True, "command": hit})
 
     with sd.InputStream(
         samplerate=16000,

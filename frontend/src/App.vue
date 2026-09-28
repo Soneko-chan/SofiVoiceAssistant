@@ -188,7 +188,7 @@ function onMicError(msg) {
 
 async function onTextSend() {
   const text = textInput.value.trim()
-  if (!text) return
+  if (!text || busy.value) return
   textInput.value = ''
   messages.value.push({ role: 'user', text })
   busy.value = true

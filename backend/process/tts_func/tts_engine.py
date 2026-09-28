@@ -59,11 +59,16 @@ def _route(text, hint):
 def _sovits(text, sovits_lang):
     global _last_backend, _last_latency
     from process.tts_func import sovits_ping
+    from process.tts_func import sovits_service
     try:
         if not sovits_ping.ready():
-            raise RuntimeError("GPT-SoVITS not running")
+            # GPT-SoVITS sleeps after SOVITS_IDLE_SLEEP_MIN of no use (~3.5 GB freed);
+            # re-spawn it lazily so the SAME voice answers instead of a Piper swap.
+            if not sovits_service.ensure_up():
+                raise RuntimeError("GPT-SoVITS not running")
         t0 = time.time()
         out = sovits_ping.synthesize(text, sovits_lang)
+        sovits_service.notify_used()
         _last_latency = time.time() - t0
         _last_backend = "gptsovits"
         return out

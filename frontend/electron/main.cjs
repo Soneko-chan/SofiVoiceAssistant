@@ -3,6 +3,11 @@ const path = require('node:path')
 
 const isDev = process.argv.includes('--dev')
 
+// Closing the pet must release RAM: the service stack (backend/wake/sovits) and the
+// loaded LLM model keep eating ~9 GB if only the window closes. Fire the backend's
+// /api/shutdown (it stops its own supervisor tree + unloads the model) before quitting.
+const BACKEND_SHUTDOWN = 'http://127.0.0.1:8000/api/shutdown'
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 392,
@@ -59,4 +64,11 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
+})
+
+app.on('before-quit', () => {
+  // Fire-and-forget: the backend tears down its own supervisor trees in a thread.
+  if (global.__sofiShutdownSent__) return
+  global.__sofiShutdownSent__ = true
+  fetch(BACKEND_SHUTDOWN, { method: 'POST' }).catch(() => {})
 })

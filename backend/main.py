@@ -2,11 +2,15 @@
 import base64
 import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 
+import requests
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -46,12 +50,16 @@ async def lifespan(app):
     threading.Thread(target=_watch_voice_drop, daemon=True).start()
     threading.Thread(target=_preload_llm, daemon=True).start()
     threading.Thread(target=_warmup_tts, daemon=True).start()
+    from process.tts_func import sovits_service
+    sovits_service.start_idle_monitor()
     yield
 
 
 def _preload_llm():
     from process.llm_funcs import llm_ollama
-    llm_ollama.warmup()
+    # ensure_ollama() also STARTS Ollama if the reboot left it off, so the brain is
+    # online by the time the pet window opens instead of answering 'my brain is offline'.
+    llm_ollama.warmup(timeout=90)
 
 
 def _warmup_tts():
@@ -72,6 +80,8 @@ def _warmup_tts():
     lang = cfg.SOVITS_PROMPT_LANG if cfg.SOVITS_PROMPT_TEXT else "en"
     try:
         out = sovits_ping.synthesize(text, lang)
+        from process.tts_func import sovits_service
+        sovits_service.notify_used()
         tmp = cfg.BASE / "samples" / "_warmup.wav"
         tmp.write_bytes(out)
         tmp.unlink(missing_ok=True)
@@ -102,6 +112,48 @@ def health():
         "tts_latency_s": round(tts_engine.latency(), 1),
         "uptime_s": int(time.time() - _START),
     }
+
+
+@app.post("/api/shutdown")
+def shutdown():
+    """Stop the local service stack (backend + wake + sovits) and unload the LLM model.
+
+    Called by the pet window's quit path. The response returns BEFORE the teardown thread
+    kills its own supervisor tree, so the client sees 'stopping'. Ollama serve daemon is
+    left up (few hundred MB, and the next launch boots the brain instantly); only the
+    loaded model runner is released. Killed processes will be respawned by start_sofi.ps1
+    on next launch.
+    """
+    def _halt():
+        time.sleep(0.6)  # let the response flush before tearing the stack down
+        try:
+            ps = requests.get(f"{cfg.OLLAMA_URL}/api/ps", timeout=5).json().get("models", [])
+            for m in ps:
+                requests.post(f"{cfg.OLLAMA_URL}/api/generate",
+                              json={"model": m["name"], "prompt": "", "keep_alive": 0, "stream": False},
+                              timeout=10)
+        except Exception as e:
+            log.warning("ollama unload at shutdown failed: %s", e)
+        # The real teardown runs in a separate worker spawned via WMI (like start_sofi.ps1):
+        # its parent becomes WmiPrvSE, so taskkill /T on the supervisor trees can NEVER hit it
+        # (an earlier DETACHED_PROCESS child sat inside the backend's own tree and died with it,
+        # leaving wake/sovits supervisors + orphaned sovits worker alive).
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        args = f"\"{pyw}\" \"{cfg.BASE / 'shutdown_worker.py'}\""
+        create = ("$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+                  f"-Arguments @{{CommandLine='{args}'}}; $r")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            subprocess.run(["powershell", "-NoProfile", "-Command", create],
+                           capture_output=True,
+                           timeout=30,
+                           creationflags=flags)
+        except Exception as e:
+            log.warning("failed to spawn shutdown worker: %s", e)
+        log.info("shutdown: teardown worker dispatched")
+
+    threading.Thread(target=_halt, daemon=True).start()
+    return {"status": "stopping"}
 
 
 @app.get("/api/wake/poll")

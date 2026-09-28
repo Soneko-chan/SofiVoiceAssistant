@@ -10,6 +10,16 @@ export function startMicRecording(maxMs = 15000) {
   let finished = false
   let resolveBlob = null
 
+  // Voice-activity detection: stop recording shortly after the user stops talking
+  // instead of waiting out the full fixed window (this is what makes every wake/PTT
+  // exchange feel instant). Falls back to maxMs when ambient noise never goes quiet.
+  const energyThreshold = 0.014
+  const tailSilenceMs = 1000
+  const minSpeechMs = 500
+  const t0 = performance.now()
+  let speechSeen = false
+  let lastVoiceAt = 0
+
   const makeBlob = () => chunksToWav16k(chunks, ctx.sampleRate)
 
   const finalize = () => {
@@ -30,7 +40,22 @@ export function startMicRecording(maxMs = 15000) {
       stream = s
       source = ctx.createMediaStreamSource(stream)
       node = ctx.createScriptProcessor(4096, 1, 1)
-      node.onaudioprocess = (ev) => chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)))
+      node.onaudioprocess = (ev) => {
+        const data = ev.inputBuffer.getChannelData(0)
+        chunks.push(new Float32Array(data))
+        let peak = 0
+        for (let i = 0; i < data.length; i++) {
+          const v = Math.abs(data[i])
+          if (v > peak) peak = v
+        }
+        const now = performance.now() - t0
+        if (peak > energyThreshold) {
+          speechSeen = true
+          lastVoiceAt = now
+        } else if (speechSeen && now - lastVoiceAt > tailSilenceMs && now > minSpeechMs) {
+          finalize()
+        }
+      }
       source.connect(node)
       node.connect(ctx.destination)
       timer = setTimeout(finalize, maxMs)
